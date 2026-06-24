@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Optional
 
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -12,14 +13,15 @@ _ENV_FILE = Path(__file__).resolve().parents[1] / ".env"
 class Settings(BaseSettings):
     """Configuracion del servicio 1 de partes (email-partes-ingestor).
 
-    A diferencia del sv1 de albaranes (que delega TODO en un
-    orquestador sv7), este sv1 de partes usa la cadena clasica y
-    directa: por cada documento logico llama primero a sv2 (extraccion
-    IA) y, con el resultado, a sv3 (persistencia + casado Sigrid).
+    Este sv1 actua como POLLER del buzon M365: cada POLL_INTERVAL_S lista
+    los correos no leidos con adjuntos, descarga los PDF y los INGIERE en el
+    pipeline asincrono de colas (sube a Blob 'input/{id}.pdf' y encola en
+    'q-extraccion'). A partir de ahi, sv2 (extraccion IA) y sv3 (persistencia
+    + casado Sigrid + SharePoint) procesan escalando por KEDA.
 
-    El buzon M365 actua como cola de trabajo: un email no leido con
-    adjuntos esta pendiente; tras procesarse se mueve a Procesados o
-    Errores.
+    El buzon actua como cola de pendientes: un email no leido con adjuntos
+    esta pendiente de ingesta; tras ingerirlo se mueve a Procesados o, si
+    falla la ingesta, a Errores.
     """
 
     # --------------------------------------------------------------- #
@@ -50,31 +52,23 @@ class Settings(BaseSettings):
     max_attachment_mb: int = Field(25, alias="MAX_ATTACHMENT_MB")
 
     # --------------------------------------------------------------- #
-    # Servicio 2 (extractor IA de partes).
+    # Salida: pipeline asincrono de colas (Storage Queue + Blob).
+    # Auth por managed identity (AZURE_CLIENT_ID en Container Apps; cadena
+    # por defecto en local). Mismos nombres que sv2/sv3.
     # --------------------------------------------------------------- #
-    sv2_base_url: str = Field("http://127.0.0.1:8010", alias="SV2_BASE_URL")
-    sv2_extract_path: str = Field(
-        "/v1/partes/extract",
-        alias="SV2_EXTRACT_PATH",
-    )
-    sv2_timeout_s: int = Field(300, alias="SV2_TIMEOUT_S")
+    colas_account_url: str = Field(..., alias="COLAS_ACCOUNT_URL")
+    blobs_account_url: str = Field(..., alias="BLOBS_ACCOUNT_URL")
+    azure_client_id: Optional[str] = Field(None, alias="AZURE_CLIENT_ID")
 
-    # --------------------------------------------------------------- #
-    # Servicio 3 (persistencia + casado Sigrid).
-    # --------------------------------------------------------------- #
-    sv3_base_url: str = Field("http://127.0.0.1:8011", alias="SV3_BASE_URL")
-    sv3_persist_path: str = Field(
-        "/v1/partes/persist",
-        alias="SV3_PERSIST_PATH",
-    )
-    sv3_timeout_s: int = Field(120, alias="SV3_TIMEOUT_S")
+    cola_extraccion: str = Field("q-extraccion", alias="COLA_EXTRACCION")
+    blob_input_container: str = Field("input", alias="BLOB_INPUT")
 
     # --------------------------------------------------------------- #
     # Logging y meta.
     # --------------------------------------------------------------- #
     log_level: str = Field("INFO", alias="LOG_LEVEL")
     log_dir: str = Field("logs", alias="LOG_DIR")
-    service_version: str = Field("1.0.0", alias="SERVICE_VERSION")
+    service_version: str = Field("2.0.0", alias="SERVICE_VERSION")
 
     model_config = SettingsConfigDict(
         env_file=_ENV_FILE,

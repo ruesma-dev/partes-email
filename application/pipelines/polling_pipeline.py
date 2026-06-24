@@ -1,5 +1,11 @@
 # application/pipelines/polling_pipeline.py
-"""Loop de polling del sv1 de partes (cadena directa sv2 -> sv3).
+"""Loop de polling del sv1 de partes (ingesta al pipeline de colas).
+
+A diferencia de la version anterior (que llamaba sv2 y sv3 en cadena HTTP
+sincrona), este sv1 desacopla: por cada documento logico sube el PDF a Blob
+y encola un trabajo en 'q-extraccion'. A partir de ahi, sv2 (extraccion IA)
+y sv3 (persistencia + casado Sigrid + SharePoint) procesan de forma
+asincrona escalando por KEDA.
 
 Flujo (run_once):
   1. Lista mensajes no leidos con adjuntos del SOURCE_FOLDER via Graph.
@@ -10,26 +16,28 @@ Flujo (run_once):
         ii.  Si es PDF multipagina, lo divide en N documentos logicos de
              1 pagina (convencion: cada pagina es un parte).
         iii. Calcula sha256 del adjunto y de cada pagina.
-        iv.  POST sv2 /v1/partes/extract -> envelope {meta, data, debug}.
-        v.   POST sv3 /v1/partes/persist con file + envelope + contexto.
-     c. Mueve el email a Procesados si TODO fue bien, o a Errores.
+        iv.  Genera un document_id de transporte (uuid) y lo INGIERE en el
+             pipeline (Blob input/{id}.pdf + mensaje en q-extraccion).
+     c. Mueve el email a Procesados si TODO se ingirio bien, o a Errores.
 
-A diferencia del sv1 de albaranes (orquestado por sv7), aqui sv1 llama
-sv2 y sv3 de forma sincrona y secuencial. No hay reintentos de sv2/sv3
-dentro del ciclo: si fallan, el email va a Errores y puede reprocesarse
-moviendolo de vuelta al inbox y marcandolo como no leido.
+Importante: aqui 'Procesados' significa *ingerido en el pipeline*, no
+*procesado end-to-end*. La extraccion/persistencia ocurren despues, de forma
+asincrona; sus fallos persistentes van a la DLQ ('-poison'), no al buzon. El
+buzon sigue actuando como cola de pendientes: un email no leido con adjuntos
+esta pendiente de ingesta. Un email puede reprocesarse moviendolo de vuelta
+al inbox y marcandolo como no leido.
 """
 from __future__ import annotations
 
 import hashlib
 import logging
 import time
+import uuid
 from datetime import datetime, timezone
 
 from domain.models.email_models import EmailAttachment, EmailMessage
-from domain.ports.extraction_client import ExtractionClient
+from domain.ports.document_sink import DocumentSink
 from domain.ports.mailbox_client import MailboxClient
-from domain.ports.persistence_client import PersistenceClient
 from infrastructure.document.pdf_page_splitter import (
     PdfPageSplitter,
     PreparedDocument,
@@ -53,13 +61,11 @@ class PollingPipeline:
         self,
         *,
         mailbox: MailboxClient,
-        extractor: ExtractionClient,
-        persistence: PersistenceClient,
+        sink: DocumentSink,
         pdf_splitter: PdfPageSplitter,
     ) -> None:
         self._mailbox = mailbox
-        self._extractor = extractor
-        self._persistence = persistence
+        self._sink = sink
         self._splitter = pdf_splitter
 
     # ----------------------------------------------------------- #
@@ -183,7 +189,9 @@ class PollingPipeline:
             mailbox=mailbox,
             message_id=msg.id,
         )
-        eligible = [a for a in attachments if self._is_eligible(a, max_attachment_bytes)]
+        eligible = [
+            a for a in attachments if self._is_eligible(a, max_attachment_bytes)
+        ]
 
         if not eligible:
             logger.warning(
@@ -235,7 +243,12 @@ class PollingPipeline:
                 attachment_id=attachment.id,
             )
         except Exception as exc:
-            logger.error("msg=%s att=%s error descarga Graph: %s", msg.id, attachment.id, exc)
+            logger.error(
+                "msg=%s att=%s error descarga Graph: %s",
+                msg.id,
+                attachment.id,
+                exc,
+            )
             return False
 
         attachment_sha256 = hashlib.sha256(file_bytes).hexdigest()
@@ -247,12 +260,17 @@ class PollingPipeline:
                 file_bytes=file_bytes,
             )
         except Exception as exc:
-            logger.error("msg=%s att=%s error splitting PDF: %s", msg.id, attachment.id, exc)
+            logger.error(
+                "msg=%s att=%s error splitting PDF: %s",
+                msg.id,
+                attachment.id,
+                exc,
+            )
             return False
 
         all_pages_ok = True
         for prepared in prepared_pages:
-            page_ok = self._process_page(
+            page_ok = self._ingest_page(
                 msg=msg,
                 attachment=attachment,
                 attachment_sha256=attachment_sha256,
@@ -262,7 +280,7 @@ class PollingPipeline:
 
         return all_pages_ok
 
-    def _process_page(
+    def _ingest_page(
         self,
         *,
         msg: EmailMessage,
@@ -271,50 +289,38 @@ class PollingPipeline:
         prepared: PreparedDocument,
     ) -> bool:
         document_sha256 = hashlib.sha256(prepared.file_bytes).hexdigest()
+        document_id = uuid.uuid4().hex
+
         logger.info(
-            "Procesando documento logico. file=%s page=%d/%d split=%s",
+            "Ingiriendo documento logico. file=%s page=%d/%d split=%s "
+            "document_id=%s",
             prepared.filename,
             prepared.page_number,
             prepared.page_count,
             prepared.was_split,
+            document_id,
         )
 
-        # ---- sv2: extraccion IA ---- #
-        try:
-            envelope = self._extractor.extract(
-                filename=prepared.filename,
-                mime_type=prepared.mime_type,
-                file_bytes=prepared.file_bytes,
-            )
-        except Exception as exc:
-            logger.error(
-                "msg=%s page=%d/%d ERROR sv2: %s",
-                msg.id,
-                prepared.page_number,
-                prepared.page_count,
-                exc,
-            )
-            return False
-
-        # ---- sv3: persistencia + casado Sigrid ---- #
         context = self._build_context(
             msg=msg,
             attachment=attachment,
             attachment_sha256=attachment_sha256,
             prepared=prepared,
             document_sha256=document_sha256,
+            document_id=document_id,
         )
+
         try:
-            result = self._persistence.persist(
+            self._sink.enqueue(
+                document_id=document_id,
                 filename=prepared.filename,
                 mime_type=prepared.mime_type,
                 file_bytes=prepared.file_bytes,
-                extraction_envelope=envelope,
                 context=context,
             )
         except Exception as exc:
             logger.error(
-                "msg=%s page=%d/%d ERROR sv3: %s",
+                "msg=%s page=%d/%d ERROR ingesta (blob/cola): %s",
                 msg.id,
                 prepared.page_number,
                 prepared.page_count,
@@ -322,16 +328,12 @@ class PollingPipeline:
             )
             return False
 
-        if not result.get("ok", False):
-            logger.error("msg=%s page=%d/%d sv3 ok=false: %r", msg.id, prepared.page_number, prepared.page_count, result)
-            return False
-
         logger.info(
-            "Documento logico OK -> persistido. file=%s page=%d/%d document_id=%s",
+            "Documento logico INGERIDO. file=%s page=%d/%d document_id=%s",
             prepared.filename,
             prepared.page_number,
             prepared.page_count,
-            result.get("document_id"),
+            document_id,
         )
         return True
 
@@ -346,8 +348,13 @@ class PollingPipeline:
         attachment_sha256: str,
         prepared: PreparedDocument,
         document_sha256: str,
+        document_id: str,
     ) -> dict:
         return {
+            "transport": {
+                "document_id": document_id,
+                "source": "email-poller",
+            },
             "email": {
                 "id": msg.id,
                 "subject": msg.subject,
@@ -394,7 +401,11 @@ class PollingPipeline:
             "image/webp",
         }
         if not is_supported:
-            logger.info("att=%s name=%r tipo no soportado -> descartado", att.id, att.name)
+            logger.info(
+                "att=%s name=%r tipo no soportado -> descartado",
+                att.id,
+                att.name,
+            )
             return False
         if max_bytes > 0 and att.size > max_bytes:
             logger.warning(

@@ -43,6 +43,10 @@ def _try_b64_json(value: str) -> Optional[dict]:
 
 
 def parse_graph_key(graph_key: str) -> Tuple[Optional[GraphCreds], Optional[str]]:
+    # Saneo defensivo: un BOM (\ufeff) o espacios al inicio del valor del
+    # secreto (p.ej. GRAPH-KEY guardado en Key Vault con BOM) rompian el
+    # parseo JSON y degradaban a "raw token", produciendo headers no-ASCII.
+    graph_key = (graph_key or "").lstrip("\ufeff").strip()
     data = _try_json(graph_key) or _try_b64_json(graph_key)
     if isinstance(data, dict) and all(
         key in data for key in ("tenant_id", "client_id", "client_secret")

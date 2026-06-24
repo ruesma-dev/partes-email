@@ -7,11 +7,13 @@ from pathlib import Path
 from application.pipelines.polling_pipeline import PollingPipeline
 from config.logging_config import configure_logging
 from config.settings import Settings
+from infrastructure.azure.blob_cliente import BlobCliente
+from infrastructure.azure.cola_cliente import ColaCliente
+from infrastructure.azure.credenciales import build_credential
 from infrastructure.document.pdf_page_splitter import PdfPageSplitter
 from infrastructure.graph.mail_client import GraphMailClient
 from infrastructure.graph.token_provider import GraphTokenProvider
-from infrastructure.http.extraction_http_client import ExtractionHttpClient
-from infrastructure.http.persistence_http_client import PersistenceHttpClient
+from infrastructure.queue.blob_queue_sink import BlobQueueSink
 
 logger = logging.getLogger(__name__)
 
@@ -20,7 +22,7 @@ def main() -> int:
     settings = Settings()
     configure_logging(Path(settings.log_dir), settings.log_level)
 
-    logger.info("Arranque email-partes-ingestor (cadena directa sv2 -> sv3)")
+    logger.info("Arranque email-partes-ingestor (poller -> pipeline de colas)")
     logger.info(
         "mailbox=%s poll=%ss source_folder=%s",
         settings.mailbox_address,
@@ -28,13 +30,14 @@ def main() -> int:
         settings.source_folder,
     )
     logger.info(
-        "sv2=%s%s  sv3=%s%s",
-        settings.sv2_base_url,
-        settings.sv2_extract_path,
-        settings.sv3_base_url,
-        settings.sv3_persist_path,
+        "blob=%s cola=%s/%s container=%s",
+        settings.blobs_account_url,
+        settings.colas_account_url,
+        settings.cola_extraccion,
+        settings.blob_input_container,
     )
 
+    # --- Graph (lectura del buzon) --- #
     token_provider = GraphTokenProvider(
         settings.graph_key,
         timeout_s=settings.graph_timeout_s,
@@ -44,21 +47,20 @@ def main() -> int:
         timeout_s=settings.graph_timeout_s,
     )
 
-    extractor = ExtractionHttpClient(
-        base_url=settings.sv2_base_url,
-        extract_path=settings.sv2_extract_path,
-        timeout_s=settings.sv2_timeout_s,
-    )
-    persistence = PersistenceHttpClient(
-        base_url=settings.sv3_base_url,
-        persist_path=settings.sv3_persist_path,
-        timeout_s=settings.sv3_timeout_s,
+    # --- Salida: ingesta al pipeline de colas (Blob + Storage Queue) --- #
+    credential = build_credential()
+    blob = BlobCliente(settings.blobs_account_url, credential)
+    cola = ColaCliente(settings.colas_account_url, credential)
+    sink = BlobQueueSink(
+        blob=blob,
+        cola=cola,
+        input_container=settings.blob_input_container,
+        cola_extraccion=settings.cola_extraccion,
     )
 
     PollingPipeline(
         mailbox=mailbox,
-        extractor=extractor,
-        persistence=persistence,
+        sink=sink,
         pdf_splitter=PdfPageSplitter(),
     ).run_forever(settings)
 
