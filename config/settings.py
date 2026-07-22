@@ -56,12 +56,29 @@ class Settings(BaseSettings):
     # Auth por managed identity (AZURE_CLIENT_ID en Container Apps; cadena
     # por defecto en local). Mismos nombres que sv2/sv3.
     # --------------------------------------------------------------- #
-    colas_account_url: str = Field(..., alias="COLAS_ACCOUNT_URL")
-    blobs_account_url: str = Field(..., alias="BLOBS_ACCOUNT_URL")
+    # Modo de salida del sink: "queue" (Blob + Storage Queue, PRODUCCION) o
+    # "http" (cadena sincrona sv2 -> sv3 por HTTP, LOCAL, sin Azure).
+    sink_mode: str = Field("queue", alias="SINK_MODE")
+
+    # Solo obligatorias en modo "queue"; en "http" no se usan (None).
+    colas_account_url: Optional[str] = Field(None, alias="COLAS_ACCOUNT_URL")
+    blobs_account_url: Optional[str] = Field(None, alias="BLOBS_ACCOUNT_URL")
     azure_client_id: Optional[str] = Field(None, alias="AZURE_CLIENT_ID")
 
     cola_extraccion: str = Field("q-extraccion", alias="COLA_EXTRACCION")
     blob_input_container: str = Field("input", alias="BLOB_INPUT")
+
+    # Modo "http" (sv1 -> sv2 -> sv3). Base URLs de los servicios locales y
+    # rutas de sus endpoints. Solo obligatorias cuando SINK_MODE=http.
+    sv2_base_url: Optional[str] = Field(None, alias="SV2_BASE_URL")
+    sv3_base_url: Optional[str] = Field(None, alias="SV3_BASE_URL")
+    sv2_extract_path: str = Field(
+        "/v1/partes/extract", alias="SV2_EXTRACT_PATH"
+    )
+    sv3_persist_path: str = Field(
+        "/v1/partes/persist", alias="SV3_PERSIST_PATH"
+    )
+    http_sink_timeout_s: int = Field(120, alias="HTTP_SINK_TIMEOUT_S")
 
     # --------------------------------------------------------------- #
     # Logging y meta.
